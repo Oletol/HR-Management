@@ -2,7 +2,7 @@
 
 ## 1. Что добавлено
 
-**Тест** `Final test · Units 1-3 (B2)` лежит в отдельном файле `content-private/tests/final-test-units-1-3.json` и импортируется в разделе Teaching tools, Tests, окно «Import test (JSON)». В course.json его нет. Это тест на время (70 минут, 66 баллов, всё проверяется автоматически). У студентов он появится только после того, как ты откроешь его для группы. В JSON указан `unitId: u3`, это просто юнит-носитель, студент его не видит.
+**Тест** `Final test · Units 1-3` лежит в отдельном файле `content-private/tests/final-test-units-1-3.json` и импортируется в разделе Teaching tools, Tests, окно «Import test (JSON)». В course.json его нет. Это тест на время (70 минут, 66 баллов, всё проверяется автоматически). У студентов он появится только после того, как ты откроешь его для группы. В JSON указан `unitId: u3`, это просто юнит-носитель, студент его не видит.
 
 | Часть | Задание | Баллы | Время |
 |---|---|---|---|
@@ -57,6 +57,8 @@ docs/media/test/test-units-1-3-listening.mp3
 5. Там выбери файл `content-private/tests/final-test-units-1-3.json` и нажми «Import new test». Курс (course.json) заново импортировать не нужно.
 6. Тест появится в списке. Нажми «Open for the group», когда будешь готова.
 7. После теста: Details. Там колонки «Left the page», «Screenshots» и кнопка «Log».
+
+Текст записи для преподавателя виден в Tests, Details, блок «Audio script and notes for the teacher». Студенты его не получают. Блоки «Audio script» и «Questions with keys» остаются открытыми, когда таблица обновляется.
 
 Если нужно поправить текст теста: измени `u3_9_test.py`, запусти `python3 u3_9_test.py` из `content-private/build`, потом «Update existing test». Обновление блокируется, пока тест открыт или есть попытки студентов, тогда импортируй под новым id.
 

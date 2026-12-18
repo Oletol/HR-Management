@@ -1133,6 +1133,8 @@ document.addEventListener("change", (e) => {
   }
 });
 
+// a block that the teacher has opened stays open when the live table is refreshed (every few seconds)
+document.addEventListener("toggle", (e) => { const d = e.target; if (d?.dataset?.keep) (T.keep ??= {})[d.dataset.keep] = d.open; }, true);
 // the test JSON that is being typed or loaded stays when the page is redrawn
 document.addEventListener("input", (e) => { if (e.target.id === "test-import-text") T.testJson = e.target.value; });
 
@@ -1503,13 +1505,14 @@ function buildTest(unitId, t) {
   if (!Array.isArray(t.exercises)) throw new Error(`Test ${t.id}: "exercises" must be a list`);
   const seenT = new Set(), keysT = {};
   // a test may hold, besides exercises, texts (html), recordings (audio) and pictures: they are shown to students as they are
-  const exercises = t.exercises.filter((b) => b.type !== "teacher-note").map((b) => {
+  const notes = [];   // teacher-note blocks (e.g. the script of the recording) stay with the keys, students never get them
+  const exercises = t.exercises.filter((b) => { if (b.type === "teacher-note") { notes.push(b.html); return false; } return true; }).map((b) => {
     if (b.type && b.type !== "exercise") return b;
     const r = stripExercise(b, seenT, `${unitId}, test ${t.id}`); keysT[b.id] = r.keys; return r.ex;
   });
   return {
     content: { unitId, testId: t.id, title: t.title || "Test", minutes: Number(t.minutes), rubric: t.rubric || "", exercises },
-    keys: { title: t.title || "Test", minutes: Number(t.minutes), keys: keysT },
+    keys: { title: t.title || "Test", minutes: Number(t.minutes), keys: keysT, ...(notes.length ? { notes } : {}) },
   };
 }
 
@@ -1761,7 +1764,7 @@ async function loadTests() {
   for (const u of T.units) {
     const k = await getDoc(doc(db, "answerKeys", u.id)).catch(() => null);
     for (const [tid, t] of Object.entries(k?.exists() ? k.data().tests || {} : {})) {
-      list.push({ key: `${u.id}--${tid}`, unitId: u.id, testId: tid, title: t.title, minutes: t.minutes, keys: t.keys || {} });
+      list.push({ key: `${u.id}--${tid}`, unitId: u.id, testId: tid, title: t.title, minutes: t.minutes, keys: t.keys || {}, notes: t.notes || [] });
     }
   }
   T.tests = list; T.testsLoaded = true; T.testsLoading = false;
@@ -1857,7 +1860,8 @@ function testDetail(g) {
     ${logSt && logA ? monitorLog(logSt, logA, c) : ""}
     <p class="muted" style="font-size:12.5px">A browser cannot see a screenshot directly. The platform records the PrintScreen key, Win+Shift+S, Cmd+Shift+3/4/5/6, printing, and a loss of focus right after such a shortcut.
     Photographing the screen with another device and screenshots made with the buttons of a phone cannot be detected.</p>
-    <details><summary>Questions with keys</summary>${preview}</details></div>`;
+    ${t.notes?.length ? `<details data-keep="tnotes" ${T.keep?.tnotes ? "open" : ""}><summary>Audio script and notes for the teacher</summary>${renderBlocks(t.notes.map((html) => ({ type: "teacher-note", html })), () => ({}))}</details>` : ""}
+    <details data-keep="tquestions" ${T.keep?.tquestions ? "open" : ""}><summary>Questions with keys</summary>${preview}</details></div>`;
 }
 
 const fmtDur = (sec) => { sec = Math.round(sec || 0); return sec < 60 ? `${sec} s` : `${Math.floor(sec / 60)} min ${String(sec % 60).padStart(2, "0")} s`; };
