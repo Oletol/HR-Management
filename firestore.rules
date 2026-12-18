@@ -59,6 +59,17 @@ service cloud.firestore {
         && exists(docPath('users', request.auth.uid))
         && testCfg(myGroupId(), key).get('open', false) == true;
     }
+    // данные контроля во время контрольной (выходы со страницы, снимки экрана, прослушивания записи):
+    // студент пишет их сам, но счётчики могут только расти, журнал ограничен по длине, лишних полей нет
+    function monitorOk(m, old) {
+      return m is map
+        && m.keys().hasOnly(['leaves', 'awaySec', 'screenshots', 'plays', 'log'])
+        && m.get('leaves', 0) is int && m.get('leaves', 0) >= old.get('leaves', 0) && m.get('leaves', 0) <= 1000
+        && m.get('awaySec', 0) is int && m.get('awaySec', 0) >= old.get('awaySec', 0) && m.get('awaySec', 0) <= 200000
+        && m.get('screenshots', 0) is int && m.get('screenshots', 0) >= old.get('screenshots', 0) && m.get('screenshots', 0) <= 1000
+        && m.get('plays', {}) is map && m.get('plays', {}).size() <= 10
+        && m.get('log', []) is list && m.get('log', []).size() <= 80;
+    }
     // id документов submissions/results: "<unitId>__<uid>"
     function ownsId(docId) {
       return signedIn() && docId.matches('^[A-Za-z0-9_-]+__' + request.auth.uid + '$');
@@ -210,7 +221,8 @@ service cloud.firestore {
         (signedIn()
           && resource.data.uid == request.auth.uid
           && resource.data.status == 'in_progress'
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['answers', 'status', 'updatedAt'])
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['answers', 'status', 'updatedAt', 'monitor'])
+          && monitorOk(request.resource.data.get('monitor', {}), resource.data.get('monitor', {}))
           && request.resource.data.answers is map
           && request.resource.data.status in ['in_progress', 'submitted']
           && request.resource.data.updatedAt == request.time

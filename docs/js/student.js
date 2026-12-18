@@ -4,15 +4,20 @@ import {
   auth, db, onAuthStateChanged, signInWithEmailAndPassword, createUserWithEmailAndPassword,
   sendPasswordResetEmail, signOut, doc, getDoc, setDoc, updateDoc, onSnapshot, collection, query, orderBy,
   serverTimestamp,
-} from "./fb.js?v=20261112b";
-import { COURSE_TITLE } from "./firebase-config.js?v=20261112b";
+} from "./fb.js?v=20261218a";
+import { COURSE_TITLE } from "./firebase-config.js?v=20261218a";
 import {
   esc, renderBlocks, readInput, fmtTime, friendlyError, authFormHTML, wireAuthForm, subId, exercisesOf, isAuto,
   isTeacherChecked, wireFlashcards, countWords, DONE, doneMap, exerciseNumbers, planTag, studentItems,
-} from "./common.js?v=20261112b";
-import { initShell, renderUnitNav, wireUnitNav } from "./shell.js?v=20261112b";
-import { feedbackHTML } from "./writing.js?v=20261112b";
-import "./speaking.js?v=20261112b";
+} from "./common.js?v=20261218a";
+import { initShell, renderUnitNav, wireUnitNav } from "./shell.js?v=20261218a";
+import { feedbackHTML } from "./writing.js?v=20261218a";
+import "./speaking.js?v=20261218a";
+import { createProctor, emptyMonitor, normMonitor } from "./proctor.js?v=20261218a";
+
+// While a test is running, the other pages of the course are closed: the student stays on the test until it is submitted
+// or the time is over. Set to false to let students move around the platform during a test.
+const LOCK_DURING_TEST = true;
 
 const $ = (s) => document.querySelector(s);
 const S = {
@@ -25,6 +30,7 @@ const S = {
   exrVer: 0,
   // timed tests: testKey -> attempt | null, content | null, result | null, local answers
   att: {}, attUnsub: {}, tcontent: {}, tres: {}, tresUnsub: {}, tdraft: {},
+  tmon: {},      // testKey -> monitoring data of the attempt (page leaves, screenshots, plays of recordings)
   unsub: [], unitUnsub: {}, resultUnsub: {},
   registering: false,
 };
@@ -103,7 +109,8 @@ function stopAll() {
   Object.values(S.resultUnsub).forEach((u) => u()); S.resultUnsub = {};
   Object.values(S.attUnsub).forEach((u) => u()); S.attUnsub = {};
   Object.values(S.tresUnsub).forEach((u) => u()); S.tresUnsub = {};
-  Object.assign(S, { profile: null, group: null, units: [], content: {}, sub: {}, server: {}, result: {}, exr: {}, att: {}, tcontent: {}, tres: {}, tdraft: {} });
+  endMonitor();
+  Object.assign(S, { profile: null, group: null, units: [], content: {}, sub: {}, server: {}, result: {}, exr: {}, att: {}, tcontent: {}, tres: {}, tdraft: {}, tmon: {} });
 }
 
 let groupUnsub = null;
@@ -113,6 +120,8 @@ function subscribeGroup(gid) {
     S.group = snap.exists() ? snap.data() : { openUnits: [], releasedUnits: [] };
     Object.keys(S.sub).forEach(lockChecked);
     $("#me-group").textContent = "Group: " + (S.group.name || gid);
+    // attempts of the open tests are followed from the start: an unfinished test locks the other pages even after a reload
+    for (const [key, t] of Object.entries(S.group.tests || {})) if (t?.open && S.user) ensureAttempt(key);
     syncUnitSubscriptions();
     renderNav(); renderMain();
   }, () => { S.group = { openUnits: [], releasedUnits: [] }; renderNav(); renderMain(); });
@@ -220,6 +229,14 @@ const unitNum = (u) => u.order || S.units.indexOf(u) + 1;
 function renderMain() {
   if (!S.user || !S.group) return;
   const r = route();
+  // a test in progress: monitoring is on, and (if locked) the student cannot open other pages
+  const live = activeTestKey();
+  syncMonitor(live);
+  if (live && LOCK_DURING_TEST && !(r.unit === "test" && r.section === live)) {
+    flash("A test is in progress. Please finish and submit it before opening other pages.");
+    location.replace(`#test/${live}`);
+    return;
+  }
   if (r.unit === "test") { renderTest(r.section); return; }
   const unit = S.units.find((u) => u.id === r.unit);
   const content = $("#content");
@@ -612,6 +629,9 @@ function ensureAttempt(key) {
     const a = snap.exists() ? snap.data({ serverTimestamps: "estimate" }) : null;
     S.att[key] = a;
     if (a && S.tdraft[key] === undefined) S.tdraft[key] = structuredClone(a.answers || {});
+    // what the database already holds about page leaves and plays (a reload does not reset it)
+    if (a && S.tmon[key] === undefined) S.tmon[key] = normMonitor(a.monitor);
+    if (!a) delete S.tmon[key];
     if (a && S.tcontent[key] === undefined && !snap.metadata.hasPendingWrites) loadTestContent(key);
     renderNav(); renderMain();
   }, () => { S.att[key] = null; renderMain(); });
@@ -656,6 +676,10 @@ function renderTest(key) {
     content.innerHTML = head + (t.open
       ? `<div class="box"><p><b>You have ${t.minutes} minutes for this test.</b> The timer starts when you click <b>Start the test</b> and cannot be paused.</p>
          <p>Your answers are saved automatically. When the time is up, the test closes and your answers are submitted as they are.</p>
+         <div class="mon-rules"><b>This test is monitored.</b> While it is running, the platform records and shows to your teacher
+           how many times you leave this page (another tab, window or application) and for how long, and every attempt to take a screenshot or to print the page.
+           ${LOCK_DURING_TEST ? "Other pages of the course are closed until you submit the test. " : ""}Stay on this page until you have submitted.
+           A recording can be played only as many times as is written next to it.</div>
          <button class="btn primary" id="start-test">Start the test</button></div>`
       : `<div class="locked-msg">This test is closed.</div>`);
     $("#start-test")?.addEventListener("click", () => startTest(key));
@@ -669,8 +693,9 @@ function renderTest(key) {
   const readOnly = a.status === "submitted" || timeUp || !t.open;
   const res = t.released ? S.tres[key] : undefined;
   const viewKey = `test/${key}/${readOnly}/${!!res}`;
-  const active = document.activeElement;
-  if (content.dataset.view === viewKey && active?.dataset?.item && content.contains(active)) { renderTestBar(key, readOnly, res); return; }
+  // the same page is not drawn again: the answers are in S.tdraft, and a new save of the monitoring data
+  // (a page leave, a play of the recording) must not move the page or take the cursor out of a field
+  if (content.dataset.view === viewKey && content.dataset.test === key) { renderTestBar(key, readOnly, res); syncLimitedAudio(); return; }
   content.dataset.view = viewKey;
   content.dataset.test = key;
   if (readOnly && a.status !== "submitted" && !timeUp) {}  // closed by the teacher
@@ -683,6 +708,7 @@ function renderTest(key) {
     + (readOnly ? "" : `<div class="row" style="margin-top:24px"><button class="btn primary" id="submit-test">Submit the test</button></div>`);
   $("#submit-test")?.addEventListener("click", () => submitTest(key, true));
   renderTestBar(key, readOnly, res);
+  syncLimitedAudio();
   if (!readOnly && timeUp === false) startTicker(key);
   if (timeUp && a.status !== "submitted") submitTest(key, false);
 }
@@ -694,8 +720,10 @@ function renderTestBar(key, readOnly, res) {
                              : `<div class="ub">Results are available, but you did not answer this test.</div>`;
   else if (readOnly) html = `<div class="ub ub-sub">✓ Your answers have been submitted. Your teacher will show the results.</div>`;
   else html = `<div class="ub" style="position:sticky;top:64px;z-index:5"><span id="save-state" class="muted">Your answers are saved automatically</span>
+      <span id="mon-note" class="mon-note" title="Your teacher sees these numbers"></span>
       <b id="test-timer" style="font-family:var(--mono);font-size:18px">${fmtLeft(deadlineOf(key) - Date.now())}</b></div>`;
   $("#unit-bar").innerHTML = html;
+  updateMonNote();
 }
 
 let ticker = null, tickerKey = null;
@@ -720,6 +748,97 @@ async function startTest(key) {
   } catch (e) { alert(friendlyError(e)); }
 }
 
+// ------------------------------------------------------------------ monitoring during a test
+// proctor.js counts page leaves and screenshot attempts; the numbers are saved in the attempt (testAttempts.monitor)
+// and the teacher sees them in the test table. Which test is running: an open test with an unfinished attempt and time left.
+function activeTestKey() {
+  for (const [key, t] of Object.entries(S.group?.tests || {})) {
+    const a = S.att[key];
+    if (t?.open && a?.status === "in_progress") { const d = deadlineOf(key); if (d && Date.now() < d) return key; }
+  }
+  return null;
+}
+let monKey = null, monBusy = false, monDirty = false;
+const proctor = createProctor({
+  win: window, doc: document,
+  isMac: /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || ""),
+  elapsed: () => { const st = S.att[monKey]?.startedAt?.toMillis?.(); return st ? Math.max(0, Math.round((Date.now() - st) / 1000)) : 0; },
+  onChange: () => monitorChanged(),
+  // a deterrent for the PrintScreen key: the picture in the clipboard is replaced with a short text
+  onShot: (how) => {
+    if (monKey && how === "PrintScreen") navigator.clipboard?.writeText?.("Screenshots are not allowed during the test.").catch(() => {});
+    flash("Screenshots and printing are recorded during the test. Your teacher will see this.");
+  },
+});
+function syncMonitor(key) {
+  if (key === monKey) return;
+  endMonitor();
+  if (!key) return;
+  S.tmon[key] = proctor.start(S.tmon[key] ?? normMonitor(S.att[key]?.monitor));
+  monKey = key;
+  updateMonNote();
+}
+function endMonitor() {
+  if (!monKey) return;
+  proctor.stop();
+  monKey = null;
+}
+function monitorChanged() {
+  updateMonNote(); syncLimitedAudio();
+  if (monBusy) { monDirty = true; return; }
+  saveMonitor();
+}
+async function saveMonitor() {
+  const key = monKey;
+  if (!key || S.att[key]?.status !== "in_progress") return;
+  monBusy = true; monDirty = false;
+  try { await updateDoc(attRef(key), { monitor: S.tmon[key], updatedAt: serverTimestamp() }); } catch {}
+  monBusy = false;
+  if (monDirty && monKey) saveMonitor();
+}
+function updateMonNote() {
+  const el = $("#mon-note"), m = S.tmon[monKey];
+  if (el && m) el.textContent = `Page left: ${m.leaves} · Screenshots: ${m.screenshots}`;
+}
+function flash(text) {
+  const el = document.createElement("div");
+  el.className = "toast"; el.textContent = text;
+  document.body.appendChild(el);
+  setTimeout(() => el.remove(), 3500);
+}
+
+// A recording with "maxPlays" can be played only that many times: the number is stored in the attempt, not in the browser.
+let limAudio = null;
+function syncLimitedAudio() {
+  const key = $("#content").dataset.test;
+  const m = S.tmon[key] || emptyMonitor();
+  document.querySelectorAll(".audio.limited").forEach((box) => {
+    const aid = box.dataset.aid, max = Number(box.dataset.max), n = m.plays?.[aid] || 0;
+    const btn = box.querySelector(".lim-play"), st = box.querySelector(".lim-state");
+    const playing = limAudio?.aid === aid;
+    const closed = !monKey || monKey !== key;
+    btn.disabled = playing || closed || n >= max;
+    btn.textContent = playing ? "Playing…" : n >= max ? "No plays left" : n === 0 ? "▶ Play the recording" : `▶ Play again (${max - n} left)`;
+    st.textContent = closed && n < max ? "The test is closed" : `Played ${n} of ${max}`;
+  });
+}
+document.addEventListener("click", (e) => {
+  const btn = e.target.closest?.(".lim-play");
+  if (!btn || btn.disabled || limAudio) return;
+  const box = btn.closest(".audio.limited"), key = $("#content").dataset.test;
+  if (!box || !key || monKey !== key) return;
+  const aid = box.dataset.aid, max = Number(box.dataset.max);
+  if (proctor.plays(aid) >= max) return;
+  const audio = new Audio(box.dataset.src);
+  limAudio = { aid, audio };
+  const done = () => { limAudio = null; syncLimitedAudio(); };
+  audio.onended = done;
+  audio.onerror = () => { proctor.undoPlay(aid); done(); flash("The recording could not be loaded. Tell your teacher."); };
+  proctor.addPlay(aid);                                   // a play is used up as soon as it starts
+  audio.play().catch(() => { proctor.undoPlay(aid); done(); });
+  syncLimitedAudio();
+});
+
 let testTimer = null;
 function onTestAnswer(el) {
   const key = $("#content").dataset.test;
@@ -733,6 +852,7 @@ function onTestAnswer(el) {
 }
 async function saveTest(key, status) {
   const data = { answers: S.tdraft[key] || {}, updatedAt: serverTimestamp() };
+  if (S.tmon[key]) data.monitor = S.tmon[key];            // the counters are saved together with the answers
   if (status) data.status = status;
   setSaveState("Saving…");
   try { await updateDoc(attRef(key), data); setSaveState("✓ Saved " + fmtTime(new Date())); return true; }
@@ -741,11 +861,15 @@ async function saveTest(key, status) {
 let submitting = false;
 async function submitTest(key, ask) {
   if (submitting || S.att[key]?.status === "submitted") return;
-  if (ask && !confirm("Submit the test now? You will not be able to change your answers.")) return;
+  if (ask) {
+    proctor.pause(1500);                                   // the confirmation window takes the focus: it is not a page leave
+    if (!confirm("Submit the test now? You will not be able to change your answers.")) return;
+  }
   submitting = true;
   clearTimeout(testTimer);
   await saveTest(key, "submitted");
   submitting = false;
+  endMonitor();
   renderMain();
 }
 

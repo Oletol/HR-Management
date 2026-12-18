@@ -216,6 +216,12 @@ body.teacher .btn.primary{background:var(--plum);border-color:var(--plum)}
 .pill.on{background:var(--ok2);border-color:#b9dcc7;color:var(--ok)}
 .pill.warn{background:var(--gold3);border-color:#c8d5ea;color:#2c4a7c}
 .pill.off{color:var(--mut)}
+.pill.bad{background:var(--bad2);border-color:#e3b9b3;color:var(--bad)}
+/* monitoring during a test */
+.mon-rules{margin:12px 0 16px;padding:12px 14px;border-left:4px solid var(--bad);background:var(--bad2);border-radius:6px;font-size:14px;line-height:1.5}
+.mon-note{font-family:var(--mono);font-size:12.5px;color:var(--mut)}
+.audio.limited .lim-row{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.audio.limited .lim-state{font-family:var(--mono);font-size:12.5px;color:var(--mut)}
 table.t{width:100%;border-collapse:collapse;font-size:14px;background:#fff;margin:12px 0;box-shadow:var(--sh2);border-radius:var(--r2);overflow:hidden}
 table.t th,table.t td{border-bottom:1px solid var(--line2);padding:9px 12px;text-align:left;vertical-align:middle}
 table.t th{background:var(--navy);color:#fff;font-size:10.5px;letter-spacing:.1em;text-transform:uppercase;font-weight:800}

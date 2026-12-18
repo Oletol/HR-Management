@@ -1,6 +1,7 @@
 // Тесты правил безопасности. Запуск:
 //   npx firebase emulators:exec --only firestore "node --test tests/"
 import { test, before, after, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
   initializeTestEnvironment, assertSucceeds, assertFails,
@@ -206,6 +207,43 @@ test('после окончания времени писать нельзя', a
   await env.withSecurityRulesDisabled(async (ctx) => setDoc(doc(ctx.firestore(), 'testAttempts', `${KEY}__${A}`),
     { ...attempt(A), startedAt: new Date(Date.now() - 5 * 60e3), updatedAt: new Date(Date.now() - 5 * 60e3) }));
   await assertFails(updateDoc(doc(as(A), 'testAttempts', `${KEY}__${A}`), { answers: { e1: { 1: 'late' } }, updatedAt: serverTimestamp() }));
+});
+// ---------- контроль во время контрольной: выходы со страницы, снимки экрана, прослушивания ----------
+const mon = (o = {}) => ({ leaves: 1, awaySec: 12, screenshots: 0, plays: { rec: 1 }, log: [{ k: 'leave', s: 30, w: 'tab' }, { k: 'back', s: 42, d: 12 }], ...o });
+test('данные контроля пишутся во время попытки; счётчики не уменьшаются', async () => {
+  await openTest();
+  const ref = doc(as(A), 'testAttempts', `${KEY}__${A}`);
+  await assertSucceeds(setDoc(ref, attempt(A)));
+  await assertSucceeds(updateDoc(ref, { monitor: mon(), updatedAt: serverTimestamp() }));
+  await assertSucceeds(updateDoc(ref, { monitor: mon({ leaves: 2, screenshots: 1 }), answers: { e1: { 1: 'x' } }, updatedAt: serverTimestamp() }));
+  await assertFails(updateDoc(ref, { monitor: mon({ leaves: 0 }), updatedAt: serverTimestamp() }));
+  await assertFails(updateDoc(ref, { monitor: mon({ leaves: 2, screenshots: 0 }), updatedAt: serverTimestamp() }));
+  await assertFails(updateDoc(ref, { monitor: mon({ awaySec: 3, leaves: 2, screenshots: 1 }), updatedAt: serverTimestamp() }));
+});
+test('в данных контроля нет лишних полей, нет нечисловых счётчиков, журнал ограничен', async () => {
+  await openTest();
+  const ref = doc(as(A), 'testAttempts', `${KEY}__${A}`);
+  await assertSucceeds(setDoc(ref, attempt(A)));
+  await assertFails(updateDoc(ref, { monitor: { ...mon(), score: 99 }, updatedAt: serverTimestamp() }));
+  await assertFails(updateDoc(ref, { monitor: mon({ leaves: '1' }), updatedAt: serverTimestamp() }));
+  await assertFails(updateDoc(ref, { monitor: mon({ log: Array.from({ length: 81 }, () => ({ k: 'leave', s: 1 })) }), updatedAt: serverTimestamp() }));
+  await assertSucceeds(updateDoc(ref, { monitor: mon({ log: Array.from({ length: 80 }, () => ({ k: 'leave', s: 1 })) }), updatedAt: serverTimestamp() }));
+});
+test('данные контроля нельзя изменить после сдачи, после окончания времени и чужой попытки', async () => {
+  await openTest();
+  const ref = doc(as(A), 'testAttempts', `${KEY}__${A}`);
+  await assertSucceeds(setDoc(ref, attempt(A)));
+  await assertFails(updateDoc(doc(as(B), 'testAttempts', `${KEY}__${A}`), { monitor: mon(), updatedAt: serverTimestamp() }));
+  await assertSucceeds(updateDoc(ref, { monitor: mon(), status: 'submitted', updatedAt: serverTimestamp() }));
+  await assertFails(updateDoc(ref, { monitor: mon({ leaves: 5 }), updatedAt: serverTimestamp() }));
+});
+test('преподаватель видит данные контроля, а новую попытку может разрешить', async () => {
+  await openTest();
+  await assertSucceeds(setDoc(doc(as(A), 'testAttempts', `${KEY}__${A}`), attempt(A)));
+  await assertSucceeds(updateDoc(doc(as(A), 'testAttempts', `${KEY}__${A}`), { monitor: mon(), updatedAt: serverTimestamp() }));
+  const snap = await getDoc(doc(as(T), 'testAttempts', `${KEY}__${A}`));
+  assert.equal(snap.data().monitor.leaves, 1);
+  await assertSucceeds(deleteDoc(doc(as(T), 'testAttempts', `${KEY}__${A}`)));
 });
 test('результаты контрольной видны только после того, как преподаватель их показал', async () => {
   await openTest();

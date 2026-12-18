@@ -1,6 +1,6 @@
 // Общие функции: отрисовка упражнений, автопроверка, подсчёт баллов.
 // Используются и студенческой, и преподавательской страницей.
-import { metricsLine } from "./transcribe.js?v=20261112b";
+import { metricsLine } from "./transcribe.js?v=20261218a";
 
 export const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -544,7 +544,22 @@ function renderVideo(b) {
   </div>`;
 }
 
+// "maxPlays": 2 – a recording in a test that can be played only that many times and cannot be paused.
+// The number of plays is kept in the student's attempt (student.js), so it cannot be reset by reloading the page.
+// The teacher's page shows the ordinary player.
+function renderLimitedAudio(b) {
+  const n = Math.max(1, Number(b.maxPlays) || 1);
+  return `<div class="audio limited" data-aid="${esc(b.id || hashStr(String(b.src)))}" data-max="${n}" data-src="${mediaSrc(b.src)}">
+    <div class="au-ic"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 15v-3a8 8 0 0 1 16 0v3"/><rect x="3" y="14" width="4" height="6" rx="1.5"/><rect x="17" y="14" width="4" height="6" rx="1.5"/></svg></div>
+    <div class="au-b">
+      <div class="au-t">${esc(b.title || "Listen")}</div>
+      <div class="lim-row"><button type="button" class="btn primary lim-play">▶ Play the recording</button><span class="lim-state"></span></div>
+      <div class="au-n">${b.note ? esc(b.note) + " · " : ""}You can listen ${n === 1 ? "once" : n + " times"}. The recording cannot be paused, and a play is used up as soon as it starts.</div>
+    </div></div>`;
+}
+
 function renderAudio(b) {
+  if (b.maxPlays && !isTeacherPage()) return renderLimitedAudio(b);
   return `<div class="audio"><div class="au-ic"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 15v-3a8 8 0 0 1 16 0v3"/><rect x="3" y="14" width="4" height="6" rx="1.5"/><rect x="17" y="14" width="4" height="6" rx="1.5"/></svg></div><div class="au-b">
       <div class="au-t">${esc(b.title || "Listen")}</div>
       <audio controls preload="none" controlslist="nodownload noplaybackrate" src="${mediaSrc(b.src)}"></audio>

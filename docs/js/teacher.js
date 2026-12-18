@@ -4,19 +4,20 @@ import {
   auth, db, onAuthStateChanged, signInWithEmailAndPassword, sendPasswordResetEmail, signOut,
   doc, getDoc, getDocs, setDoc, updateDoc, deleteDoc, onSnapshot, collection, query, where, orderBy,
   writeBatch, arrayUnion, arrayRemove, serverTimestamp, deleteField,
-} from "./fb.js?v=20261112b";
-import { COURSE_TITLE } from "./firebase-config.js?v=20261112b";
+} from "./fb.js?v=20261218a";
+import { COURSE_TITLE } from "./firebase-config.js?v=20261218a";
 import {
   esc, renderBlocks, renderExercise, exercisesOf, isAuto, gradeAuto, buildResult, keyText, norm,
   fmtTime, friendlyError, authFormHTML, wireAuthForm, subId, KIND_LABEL, isTeacherChecked, gradeExercise, wireFlashcards, isManual,
-  isCorrect, readInput, doneMap, isTranslation, exerciseNumbers, fmtDate, todayISO, answerLabel, r2, keyForStudents, studentItems,
-} from "./common.js?v=20261112b";
-import { initShell, renderUnitNav, wireUnitNav } from "./shell.js?v=20261112b";
-import { loadVocab, checkGrammar, vocabProfile, unitVocabulary, feedbackHTML, sleep, findGrammar, textLevel } from "./writing.js?v=20261112b";
-import { learnerIssues, expandGrammar, STRUCTURES } from "./grammar.js?v=20261112b";
-import { aiCheck, aiReady, aiSettings, saveAiSettings, endpoint, PROVIDERS, listModels, testAi } from "./ai-check.js?v=20261112b";
-import "./speaking.js?v=20261112b";
-import { isWritingTask, measure, METRICS, toCSV } from "./progress.js?v=20261112b";
+  isCorrect, readInput, doneMap, isTranslation, exerciseNumbers, fmtDate, todayISO, answerLabel, r2, keyForStudents, studentItems, hashStr,
+} from "./common.js?v=20261218a";
+import { normMonitor, MAX_LOG, LEAVE_WHY } from "./proctor.js?v=20261218a";
+import { initShell, renderUnitNav, wireUnitNav } from "./shell.js?v=20261218a";
+import { loadVocab, checkGrammar, vocabProfile, unitVocabulary, feedbackHTML, sleep, findGrammar, textLevel } from "./writing.js?v=20261218a";
+import { learnerIssues, expandGrammar, STRUCTURES } from "./grammar.js?v=20261218a";
+import { aiCheck, aiReady, aiSettings, saveAiSettings, endpoint, PROVIDERS, listModels, testAi } from "./ai-check.js?v=20261218a";
+import "./speaking.js?v=20261218a";
+import { isWritingTask, measure, METRICS, toCSV } from "./progress.js?v=20261218a";
 
 const $ = (s) => document.querySelector(s);
 const ls = {
@@ -32,7 +33,7 @@ const T = {
   includeDrafts: false,
   groupFilter: null,
   showCorrect: ls.get("showCorrect", "1") === "1",
-  tests: [], testsLoaded: false, testSel: null, attempts: [], testRes: {}, testContent: {},
+  tests: [], testsLoaded: false, testSel: null, attempts: [], testRes: {}, testContent: {}, logUid: null,
   unsub: [], ctxUnsub: [],
   practice: {},          // unitId -> {exId: {itemId: value}}: what the teacher types in the unit (kept in this tab only)
   mistOpen: new Set(),   // exercises whose list of students' mistakes is open
@@ -345,7 +346,7 @@ async function downloadDocx(unitId, ver, btn) {
   try {
     const d = await loadUnitData(unitId);
     if (!d?.content) throw new Error("This unit has no content yet.");
-    const { exportUnitDocx, saveBlob } = await import("./export-docx.js?v=20261112b");
+    const { exportUnitDocx, saveBlob } = await import("./export-docx.js?v=20261218a");
     const teacher = ver === "teacher";
     const sections = d.content.sections.map((s) => ({ ...s, subtitle: (u.sections || []).find((m) => m.id === s.id)?.subtitle || s.subtitle || "" }));
     const blob = await exportUnitDocx({ courseTitle: COURSE_TITLE, unitNum: unitNum(u), unitTitle: u.title, sections,
@@ -1122,11 +1123,18 @@ document.addEventListener("change", (e) => {
     toast("The student has been moved to another group.");
     await loadAllUsers();
   });
+  if (e.target.id === "test-import-file") {
+    const f = e.target.files[0];
+    if (f) f.text().then((t) => { T.testJson = t; const ta = $("#test-import-text"); if (ta) ta.value = t; });
+  }
   if (e.target.id === "import-file") {
     const f = e.target.files[0];
     if (f) f.text().then((t) => { $("#import-text").value = t; });
   }
 });
+
+// the test JSON that is being typed or loaded stays when the page is redrawn
+document.addEventListener("input", (e) => { if (e.target.id === "test-import-text") T.testJson = e.target.value; });
 
 document.addEventListener("click", (e) => {
   const b = e.target.closest("[data-act]");
@@ -1183,6 +1191,8 @@ document.addEventListener("click", (e) => {
     "lesson-del": () => deleteLesson(b.dataset.date),
     "att": () => toggleAbsent(b.dataset.date, b.dataset.uid),
     "import": () => importCourse(),
+    "test-import-new": () => importTest(false),
+    "test-import-update": () => importTest(true),
     "delete-unit": () => deleteUnit(u),
     "create-group": () => createGroup(),
     "load-users": () => loadAllUsers(),
@@ -1194,7 +1204,8 @@ document.addEventListener("click", (e) => {
     }),
     "test-release": () => releaseTest(b.dataset.key),
     "test-unrelease": () => guard(async () => updateDoc(doc(db, "groups", T.gid), { [`tests.${b.dataset.key}.released`]: false })),
-    "test-select": () => { T.testSel = b.dataset.key; subscribeAttempts(); render(true); },
+    "test-select": () => { T.testSel = b.dataset.key; T.logUid = null; subscribeAttempts(); render(true); },
+    "test-log": () => { T.logUid = T.logUid === b.dataset.uid ? null : b.dataset.uid; render(true); },
     "test-reset": () => guard(async () => {
       if (!confirm("Delete this student's attempt so that they can take the test again?")) return;
       const id = `${T.testSel}__${b.dataset.uid}`;
@@ -1484,6 +1495,24 @@ function stripExercise(b, seen, where) {
   return { ex: { ...b, type: "exercise", items }, keys };
 }
 
+// One timed test: what students receive (questions) and what only the teacher has (keys).
+// Used by the course import (unit.tests) and by the separate “Import test (JSON)”.
+function buildTest(unitId, t) {
+  if (!t.id || !/^[A-Za-z0-9_-]+$/.test(t.id)) throw new Error(`Unit ${unitId}: test with a missing or invalid id “${t.id}” (use Latin letters, digits, - and _)`);
+  if (!(Number(t.minutes) > 0)) throw new Error(`Test ${t.id}: set "minutes" (the time limit)`);
+  if (!Array.isArray(t.exercises)) throw new Error(`Test ${t.id}: "exercises" must be a list`);
+  const seenT = new Set(), keysT = {};
+  // a test may hold, besides exercises, texts (html), recordings (audio) and pictures: they are shown to students as they are
+  const exercises = t.exercises.filter((b) => b.type !== "teacher-note").map((b) => {
+    if (b.type && b.type !== "exercise") return b;
+    const r = stripExercise(b, seenT, `${unitId}, test ${t.id}`); keysT[b.id] = r.keys; return r.ex;
+  });
+  return {
+    content: { unitId, testId: t.id, title: t.title || "Test", minutes: Number(t.minutes), rubric: t.rubric || "", exercises },
+    keys: { title: t.title || "Test", minutes: Number(t.minutes), keys: keysT },
+  };
+}
+
 function splitUnit(u) {
   if (!u.id || !/^[A-Za-z0-9_-]+$/.test(u.id)) throw new Error(`Invalid unit id “${u.id}” (use Latin letters, digits, - and _)`);
   if (!u.title) throw new Error(`Unit ${u.id} has no title`);
@@ -1496,12 +1525,9 @@ function splitUnit(u) {
   // timed tests: hidden from students until the teacher opens them
   const tests = {}, testKeys = {};
   for (const t of u.tests || []) {
-    if (!t.id || !/^[A-Za-z0-9_-]+$/.test(t.id) || tests[t.id]) throw new Error(`Unit ${u.id}: test with a missing or repeated id “${t.id}”`);
-    if (!(Number(t.minutes) > 0)) throw new Error(`Test ${t.id}: set "minutes" (the time limit)`);
-    const seenT = new Set(), keysT = {};
-    const exercises = (t.exercises || []).map((b) => { const r = stripExercise(b, seenT, `${u.id}, test ${t.id}`); keysT[b.id] = r.keys; return r.ex; });
-    tests[t.id] = { unitId: u.id, testId: t.id, title: t.title || "Test", minutes: Number(t.minutes), rubric: t.rubric || "", exercises };
-    testKeys[t.id] = { title: t.title || "Test", minutes: Number(t.minutes), keys: keysT };
+    const b = buildTest(u.id, t);
+    if (tests[t.id]) throw new Error(`Unit ${u.id}: the test id “${t.id}” is repeated`);
+    tests[t.id] = b.content; testKeys[t.id] = b.keys;
   }
   if (!hasContent) return { meta, tests, keys: Object.keys(tests).length ? { exercises: {}, notes: {}, tests: testKeys } : null };
   const keys = {}, notes = {}, seen = new Set();
@@ -1543,7 +1569,12 @@ async function importCourse() {
       const id = list[i].id;
       batch.set(doc(db, "units", id), p.meta);
       if (p.content) batch.set(doc(db, "unitContent", id), p.content);
-      if (p.keys) batch.set(doc(db, "answerKeys", id), p.keys);
+      if (p.keys) {
+        // keys of tests that were imported separately stay unless this unit file declares its own tests
+        const own = Object.keys(p.tests || {}).length > 0;
+        const { tests: tk, ...rest } = p.keys;
+        batch.set(doc(db, "answerKeys", id), own ? p.keys : rest, { mergeFields: own ? ["exercises", "notes", "tests"] : ["exercises", "notes"] });
+      }
       for (const [tid, t] of Object.entries(p.tests || {})) batch.set(doc(db, "testContent", `${id}--${tid}`), t);
     });
     await batch.commit();
@@ -1563,6 +1594,66 @@ async function importCourse() {
   clearTimeout(slow);
   if (btn) btn.disabled = false;
   if (T.importStatus === "Importing…") setImportStatus(`<b style="color:var(--bad)">The import did not work:</b> ${esc(T.lastError || "unknown error")}`);
+}
+
+// ------------------------------------------------------------------ Import test (JSON): one test on its own
+function setTestImportStatus(html) {
+  T.testImportStatus = html;
+  const el = $("#test-import-status");
+  if (el) el.innerHTML = html;
+}
+async function importTest(update) {
+  setTestImportStatus("Importing…");
+  let done = false;
+  await guard(async () => {
+    const raw = ($("#test-import-text")?.value ?? T.testJson ?? "").trim();
+    if (!raw) throw new Error("Paste the test JSON or choose a file.");
+    let j;
+    try { j = JSON.parse(raw); } catch (e) { throw new Error("The JSON has an error: " + e.message); }
+    if (Array.isArray(j) || j.units) throw new Error("This is a course file. Import it in Course content. Here one test is imported: {unitId, id, title, minutes, rubric, exercises}.");
+    for (const f of ["unitId", "id", "title", "minutes", "rubric", "exercises"]) {
+      if (j[f] === undefined || j[f] === null) throw new Error(`The required field “${f}” is missing.`);
+    }
+    if (!T.units.some((u) => u.id === j.unitId)) throw new Error(`There is no unit “${j.unitId}” in the course. Units: ${T.units.map((u) => u.id).join(", ") || "none yet"}.`);
+    const built = buildTest(j.unitId, j);            // validate first
+    const key = `${j.unitId}--${j.id}`;
+    const keysRef = doc(db, "answerKeys", j.unitId);
+    const kd = await getDoc(keysRef);
+    const exists = !!kd.data()?.tests?.[j.id] || (await getDoc(doc(db, "testContent", key))).exists();
+    if (!update && exists) throw new Error(`The test “${j.id}” already exists in unit ${j.unitId}. Change the id, or use “Update existing test”.`);
+    if (update) {
+      if (!exists) throw new Error(`There is no test “${j.id}” in unit ${j.unitId} yet. Use “Import new test”.`);
+      const openIn = T.groups.filter((g) => g.tests?.[key]?.open).map((g) => g.name);
+      if (openIn.length) throw new Error(`The test is open now for: ${openIn.join(", ")}. Close it first.`);
+      const [a, r] = await Promise.all(["testAttempts", "testResults"].map((c) => getDocs(query(collection(db, c), where("testKey", "==", key)))));
+      if (a.size || r.size) throw new Error(`Students already have ${a.size} attempts and ${r.size} results for this test, so it cannot be replaced. Import it under a new id.`);
+      if (!confirm(`Replace the test “${built.content.title}” (${key}) with the new version?`)) throw new Error("Cancelled.");
+    }
+    const batch = writeBatch(db);
+    batch.set(doc(db, "testContent", key), built.content);
+    if (kd.exists()) batch.update(keysRef, { [`tests.${j.id}`]: built.keys });
+    else batch.set(keysRef, { tests: { [j.id]: built.keys } });
+    await batch.commit();
+    const n = built.content.exercises.filter((b) => b.type === "exercise").reduce((m, b) => m + b.items.length, 0);
+    T.testJson = ""; T.testsLoaded = false; delete T.testContent?.[key];
+    const ta = $("#test-import-text"); if (ta) ta.value = "";
+    setTestImportStatus(`<b style="color:var(--ok)">✓ ${update ? "Updated" : "Imported"} “${esc(built.content.title)}” (${esc(key)}), ${n} questions, ${built.content.minutes} minutes, at ${fmtTime(new Date())}.</b> The test is hidden from students until you open it for a group.`);
+    toast(update ? "Test updated." : "Test imported.");
+    done = true; render(true);
+  });
+  if (!done) setTestImportStatus(`<b style="color:var(--bad)">The test was not imported:</b> ${esc(T.lastError || "unknown error")}`);
+}
+
+function testImportBox() {
+  return `<div class="box">
+    <h3 style="margin-top:0">Import test (JSON)</h3>
+    <p class="muted">Imports one test independently. Required fields: <code>unitId</code>, <code>id</code>, <code>title</code>, <code>minutes</code>, <code>rubric</code>, <code>exercises</code>. Unit content, notes, other tests and student data are left unchanged.</p>
+    <div class="row"><input type="file" id="test-import-file" accept=".json,application/json"></div>
+    <textarea class="json" id="test-import-text" placeholder='{"unitId":"u3","id":"final","title":"Final test","minutes":70,"rubric":"…","exercises":[…]}'>${esc(T.testJson || "")}</textarea>
+    <div class="row"><button class="btn primary" data-act="test-import-new">Import new test</button><button class="btn" data-act="test-import-update">Update existing test</button></div>
+    <p class="muted">A duplicate id is rejected by the first button. Updating is a separate confirmed action and is blocked while the test is open or if attempts/results already exist.</p>
+    <p id="test-import-status" class="muted">${T.testImportStatus || ""}</p>
+  </div>`;
 }
 
 async function deleteUnit(u) {
@@ -1661,7 +1752,7 @@ async function createGroup() {
 }
 
 // ================================================================== Timed tests
-// Tests are described in course.json (unit.tests) and stored apart from the book:
+// Tests are imported on their own (Tests, “Import test (JSON)”) or are described in course.json (unit.tests); they are stored apart from the book:
 // testContent/{unitId--testId} — questions; answerKeys/{unitId}.tests — keys.
 async function loadTests() {
   if (T.testsLoading) return;
@@ -1695,9 +1786,10 @@ setInterval(() => { if (route().tool === "tests" && T.testSel) render(); }, 5000
 function viewTests() {
   const g = group();
   const head = pageHead("Teaching tools", "Tests", "Timed tests stay hidden from students until you open them for a group.");
-  if (!g) return head + `<div class="box">First create a group in <a href="#tools/groups">Groups &amp; students</a>.</div>`;
-  if (!T.testsLoaded) { loadTests(); return head + `<p class="muted">Loading…</p>`; }
-  if (!T.tests.length) return head + `<div class="box">There are no tests in the course yet. Tests are added to a unit in the course file (<code>"tests"</code>) and imported in <a href="#tools/content">Course content</a>.</div>`;
+  const imp = testImportBox();
+  if (!g) return head + imp + `<div class="box">First create a group in <a href="#tools/groups">Groups &amp; students</a>.</div>`;
+  if (!T.testsLoaded) { loadTests(); return head + imp + `<p class="muted">Loading…</p>`; }
+  if (!T.tests.length) return head + imp + `<div class="box">There are no tests yet. Import one above.</div>`;
   if (T.testSel) subscribeAttempts();
   const rows = T.tests.map((t) => {
     const cfg = g.tests?.[t.key];
@@ -1717,7 +1809,7 @@ function viewTests() {
         <button class="btn small" data-act="test-select" data-key="${esc(t.key)}">Details</button>
       </td></tr>`;
   }).join("");
-  return head + `<table class="t"><tr><th>Test</th><th>Time</th><th>Group ${esc(g.name)}</th><th></th></tr>${rows}</table>
+  return head + imp + `<table class="t"><tr><th>Test</th><th>Time</th><th>Group ${esc(g.name)}</th><th></th></tr>${rows}</table>
     ${T.testSel ? testDetail(g) : ""}`;
 }
 
@@ -1739,20 +1831,54 @@ function testDetail(g) {
     let prelim = "";
     if (a && c) {
       let sc = 0, mx = 0;
-      for (const ex of c.exercises || []) { const gr = gradeExercise(ex, a.answers?.[ex.id], t.keys[ex.id]); if (isAuto(ex)) { sc += gr.score; mx += gr.max; } }
+      for (const ex of c.exercises || []) { if (ex.type !== "exercise") continue; const gr = gradeExercise(ex, a.answers?.[ex.id], t.keys[ex.id]); if (isAuto(ex)) { sc += gr.score; mx += gr.max; } }
       prelim = `${sc} / ${mx}`;
     }
     const answered = a ? Object.values(a.answers || {}).reduce((n, ex) => n + Object.values(ex).filter((v) => String(v).trim()).length, 0) : 0;
-    return `<tr><td><b>${esc(st.name)}</b></td><td>${status}</td><td>${a ? fmtTime(a.startedAt) : ""}</td><td>${time}</td>
+    const m = a ? normMonitor(a.monitor) : null;
+    const leaves = m ? `<span class="pill ${m.leaves === 0 ? "on" : m.leaves < 3 ? "warn" : "bad"}">${m.leaves}×</span>${m.leaves ? ` <small class="muted">${esc(fmtDur(m.awaySec))}</small>` : ""}` : "";
+    const shots = m ? `<span class="pill ${m.screenshots ? "bad" : "on"}">${m.screenshots}</span>` : "";
+    return `<tr class="${T.logUid === st.uid ? "sel" : ""}"><td><b>${esc(st.name)}</b></td><td>${status}</td><td>${a ? fmtTime(a.startedAt) : ""}</td><td>${time}</td>
       <td class="num">${a ? answered : ""}</td><td class="num">${prelim}</td><td class="num">${r ? `<b>${r.score} / ${r.max}</b>` : ""}</td>
-      <td>${a ? `<button class="btn small" data-act="test-reset" data-uid="${esc(st.uid)}">Allow a new attempt</button>` : ""}</td></tr>`;
+      <td>${leaves}</td><td class="num">${shots}</td>
+      <td class="row">${a ? `<button class="btn small" data-act="test-log" data-uid="${esc(st.uid)}">Log</button>
+        <button class="btn small" data-act="test-reset" data-uid="${esc(st.uid)}">Allow a new attempt</button>` : ""}</td></tr>`;
   }).join("");
+  const flagged = (T.attempts || []).map((a) => normMonitor(a.monitor));
+  const nLeft = flagged.filter((m) => m.leaves > 0).length, nShot = flagged.filter((m) => m.screenshots > 0).length;
+  const logSt = T.logUid && T.students.find((s) => s.uid === T.logUid), logA = logSt && byUid[logSt.uid];
   const preview = c ? renderBlocks(c.exercises || [], (ex) => ({ key: t.keys[ex.id] || {}, readOnly: true })) : `<p class="muted">Loading…</p>`;
   return `<div class="box"><h2 style="margin-top:0">${esc(t.title)} <span class="muted" style="font-size:16px">· ${t.minutes} minutes · group ${esc(g.name)}</span></h2>
-    <p class="muted">The table updates live. “Score” is preliminary; students see it only after “Check &amp; show results”.</p>
-    <table class="t"><tr><th>Student</th><th>Status</th><th>Started</th><th>Time</th><th>Answered</th><th>Score</th><th>Released</th><th></th></tr>
-    ${rows || `<tr><td colspan="8" class="muted">There are no students in this group yet.</td></tr>`}</table>
+    <p class="muted">The table updates live. “Score” is preliminary; students see it only after “Check &amp; show results”.
+    <b>Left the page</b> is the number of times a student moved to another tab, window or application (with the total time away).
+    <b>Screenshots</b> counts attempts to take a screenshot or to print the page. ${flagged.length ? `Left the page at least once: <b>${nLeft}</b> of ${flagged.length}; screenshot attempts: <b>${nShot}</b> of ${flagged.length}.` : ""}</p>
+    <table class="t"><tr><th>Student</th><th>Status</th><th>Started</th><th>Time</th><th>Answered</th><th>Score</th><th>Released</th><th>Left the page</th><th>Screenshots</th><th></th></tr>
+    ${rows || `<tr><td colspan="10" class="muted">There are no students in this group yet.</td></tr>`}</table>
+    ${logSt && logA ? monitorLog(logSt, logA, c) : ""}
+    <p class="muted" style="font-size:12.5px">A browser cannot see a screenshot directly. The platform records the PrintScreen key, Win+Shift+S, Cmd+Shift+3/4/5/6, printing, and a loss of focus right after such a shortcut.
+    Photographing the screen with another device and screenshots made with the buttons of a phone cannot be detected.</p>
     <details><summary>Questions with keys</summary>${preview}</details></div>`;
+}
+
+const fmtDur = (sec) => { sec = Math.round(sec || 0); return sec < 60 ? `${sec} s` : `${Math.floor(sec / 60)} min ${String(sec % 60).padStart(2, "0")} s`; };
+const fmtOff = (s) => `${Math.floor((s || 0) / 60)}:${String((s || 0) % 60).padStart(2, "0")}`;
+// what the student did during the test: when they left the page, how long they were away, screenshot attempts, plays of recordings
+function monitorLog(st, a, c) {
+  const m = normMonitor(a.monitor);
+  const rows = m.log.map((e) => {
+    const at = `<td class="num">${fmtOff(e.s)}</td>`;
+    if (e.k === "leave") return `<tr>${at}<td><span class="pill warn">left the page</span></td><td>${esc(LEAVE_WHY[e.w] || e.w || "")}</td></tr>`;
+    if (e.k === "back") return `<tr>${at}<td><span class="pill off">came back</span></td><td>after ${esc(fmtDur(e.d))}</td></tr>`;
+    if (e.k === "shot") return `<tr>${at}<td><span class="pill bad">screenshot</span></td><td>${esc(e.w || "")}</td></tr>`;
+    return "";
+  }).join("");
+  const audio = (c?.exercises || []).filter((b) => b.type === "audio" && b.maxPlays)
+    .map((b) => { const id = b.id || hashStr(String(b.src)); return `${esc(b.title || "Recording")}: ${m.plays[id] || 0} of ${b.maxPlays} plays used`; }).join("; ");
+  return `<div class="box" style="margin-top:16px"><h3 style="margin-top:0">Monitoring log · ${esc(st.name)}</h3>
+    <p class="muted">Left the page: <b>${m.leaves}</b> (${esc(fmtDur(m.awaySec))} in total) · screenshot attempts: <b>${m.screenshots}</b>${audio ? ` · ${audio}` : ""}.
+    Time is counted from the start of the test.${m.log.length >= MAX_LOG ? ` Only the last ${MAX_LOG} events are listed; the totals are exact.` : ""}</p>
+    ${rows ? `<table class="t"><tr><th>Minute</th><th>Event</th><th>Detail</th></tr>${rows}</table>` : `<p>No events: the student stayed on the page.</p>`}
+    <button class="btn small" data-act="test-log" data-uid="${esc(st.uid)}">Close the log</button></div>`;
 }
 
 async function openTest(key) {
@@ -1777,7 +1903,7 @@ async function releaseTest(key) {
     for (const a of atts) {
       const items = {}; let score = 0, max = 0;
       for (const ex of c.exercises || []) {
-        if (!isAuto(ex)) continue;
+        if (ex.type !== "exercise" || !isAuto(ex)) continue;
         const gr = gradeExercise(ex, a.answers?.[ex.id], t.keys[ex.id]);
         gr.items = studentItems(ex, gr.items, T.showCorrect);
         items[ex.id] = gr.items; score += gr.score; max += gr.max;
